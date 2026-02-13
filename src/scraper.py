@@ -40,30 +40,12 @@ def extract_publications_from_page(page: Page, url: str, source_name: str) -> li
     except PwTimeout:
         log.warning(f"Timeout waiting for networkidle on {url}")
 
-    # Try multiple selectors that ISA SharePoint pages use
-    # The site typically renders items in list/table format
-    selectors = [
-        # Common SharePoint list items
-        "div.news-item, div.item-row, tr.ms-itmhover",
-        # Links within content area
-        "div.main-content a[href], div.content-area a[href], main a[href]",
-        # Table rows with links
-        "table tbody tr",
-        # Generic content links
-        ".lobby-item, .news-lobby-item, .item-wrapper",
-    ]
-
-    items = []
-    for sel in selectors:
-        items = page.query_selector_all(sel)
-        if items:
-            log.info(f"Found {len(items)} items with selector: {sel}")
-            break
-
-    if not items:
-        # Fallback: grab all links in the page body
-        log.warning(f"No items found with known selectors on {url}, falling back to all links")
-        items = page.query_selector_all("a[href]")
+    # ISA pages use a specific UL with class 'list-page-search' for publication listings
+    items = page.query_selector_all("ul.list-page-search > li")
+    if items:
+        log.info(f"Found {len(items)} items with selector: ul.list-page-search > li")
+    else:
+        log.warning(f"No items found with 'ul.list-page-search > li' on {url}")
 
     for item in items:
         try:
@@ -105,6 +87,16 @@ def _extract_single_item(item, page: Page, page_url: str, source_name: str) -> d
     if "#" == href or not href or "javascript:" in href:
         return None
     if "new.isa.gov.il" not in full_url and not href.startswith("/"):
+        return None
+
+    # Skip navigation / breadcrumb / sidebar links
+    NAV_TEXTS = {"דף הבית", "תאגידים", "עמדות הרשות", "הודעות סגל", "חקיקה",
+                 "פרסומים", "אודות", "צור קשר", "חיפוש", "ביקורת ואכיפה",
+                 "בינלאומי", "דיווח רישום והפצה", "משקיעים", "מפוקחים"}
+    if title in NAV_TEXTS:
+        return None
+    # Skip links that are just "/" (homepage)
+    if href == "/":
         return None
 
     # Try to find date near the item
