@@ -1,0 +1,9 @@
+data/
+downloads/
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+dist/
+build/
+.env
