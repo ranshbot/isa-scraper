@@ -7,7 +7,7 @@ from urllib.parse import urljoin
 
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PwTimeout
 
-from .config import BASE_URL, PAGES, HEADLESS, SLOW_MO, TIMEOUT_MS, DOWNLOADS_DIR, DB_PATH, DATE_CUTOFF
+from .config import BASE_URL, PAGES, HEADLESS, SLOW_MO, TIMEOUT_MS, DOWNLOADS_DIR, DB_PATH, DEFAULT_CUTOFF_DATE
 from .database import Database
 from .downloader import download_file
 
@@ -17,6 +17,9 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 log = logging.getLogger(__name__)
+
+# Will be set from CLI or default
+CUTOFF_DATE: datetime | None = None
 
 
 def parse_hebrew_date(text: str) -> str | None:
@@ -30,6 +33,59 @@ def parse_hebrew_date(text: str) -> str | None:
     return None
 
 
+def click_load_more(page: Page) -> bool:
+    """Try to click 'load more' / pagination buttons. Returns True if more content was loaded."""
+    # Common Hebrew "load more" texts
+    selectors = [
+        "button:has-text('טען עוד')",
+        "button:has-text('הצג עוד')",
+        "a:has-text('טען עוד')",
+        "a:has-text('הצג עוד')",
+        "button:has-text('עוד')",
+        ".load-more",
+        ".show-more",
+        "button.more",
+        "[class*='load-more']",
+        "[class*='show-more']",
+        # Pagination next
+        "a:has-text('הבא')",
+        "a:has-text('>')",
+        ".pagination .next",
+        "li.next a",
+    ]
+    for sel in selectors:
+        try:
+            btn = page.query_selector(sel)
+            if btn and btn.is_visible():
+                btn.click()
+                page.wait_for_timeout(2000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=10000)
+                except PwTimeout:
+                    pass
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def load_all_content(page: Page, max_clicks: int = 20) -> int:
+    """Keep clicking 'load more' until no more content. Returns number of clicks."""
+    clicks = 0
+    for _ in range(max_clicks):
+        before_count = len(page.query_selector_all("ul.list-page-search > li"))
+        if click_load_more(page):
+            clicks += 1
+            after_count = len(page.query_selector_all("ul.list-page-search > li"))
+            if after_count == before_count:
+                break  # No new items loaded
+        else:
+            break
+    if clicks:
+        log.info(f"  Clicked 'load more' {clicks} times")
+    return clicks
+
+
 def extract_publications_from_page(page: Page, url: str, source_name: str) -> list[dict]:
     """Extract publication links from a loaded page."""
     publications = []
@@ -39,6 +95,9 @@ def extract_publications_from_page(page: Page, url: str, source_name: str) -> li
         page.wait_for_load_state("networkidle", timeout=TIMEOUT_MS)
     except PwTimeout:
         log.warning(f"Timeout waiting for networkidle on {url}")
+
+    # Load all paginated content
+    load_all_content(page)
 
     # ISA pages use a specific UL with class 'list-page-search' for publication listings
     items = page.query_selector_all("ul.list-page-search > li")
@@ -106,11 +165,11 @@ def _extract_single_item(item, page: Page, page_url: str, source_name: str) -> d
     if date_match:
         date_str = parse_hebrew_date(date_match.group(1))
 
-    # Filter by date if we have one
-    if date_str:
+    # Filter by cutoff date (if no date, include anyway)
+    if date_str and CUTOFF_DATE:
         try:
             pub_date = datetime.strptime(date_str, "%Y-%m-%d")
-            if pub_date < DATE_CUTOFF:
+            if pub_date < CUTOFF_DATE:
                 return None
         except ValueError:
             pass
@@ -127,24 +186,26 @@ def _extract_single_item(item, page: Page, page_url: str, source_name: str) -> d
     }
 
 
-def scrape_page(page: Page, db: Database, name: str, category: str, url_path: str) -> int:
-    """Scrape a single ISA page. Returns number of new publications."""
+def scrape_page(page: Page, db: Database, name: str, category: str, url_path: str) -> dict:
+    """Scrape a single ISA page. Returns stats dict."""
     url = BASE_URL + url_path
     log.info(f"Scraping: {name} -> {url}")
+    stats = {"name": name, "found": 0, "new": 0, "files": 0, "errors": 0}
 
     try:
         page.goto(url, timeout=TIMEOUT_MS, wait_until="domcontentloaded")
     except PwTimeout:
         log.error(f"Timeout navigating to {url}")
-        return 0
+        stats["errors"] += 1
+        return stats
 
     # Give SPA time to render
     page.wait_for_timeout(3000)
 
     pubs = extract_publications_from_page(page, url, name)
+    stats["found"] = len(pubs)
     log.info(f"Found {len(pubs)} candidate items on {name}")
 
-    new_count = 0
     for pub in pubs:
         if db.url_exists(pub["url"]):
             continue
@@ -167,11 +228,13 @@ def scrape_page(page: Page, db: Database, name: str, category: str, url_path: st
                     file_path = existing
                 else:
                     file_path = str(path.relative_to(DOWNLOADS_DIR.parent))
+                    stats["files"] += 1
                 file_hash = fhash
                 file_size = fsize
                 content_type = ctype
             except Exception as e:
                 log.warning(f"Failed to download {pub['url']}: {e}")
+                stats["errors"] += 1
 
         inserted = db.insert(
             url=pub["url"],
@@ -186,16 +249,21 @@ def scrape_page(page: Page, db: Database, name: str, category: str, url_path: st
             file_size=file_size,
         )
         if inserted:
-            new_count += 1
+            stats["new"] += 1
             log.info(f"  NEW: {pub.get('title', pub['url'][:80])}")
 
-    return new_count
+    return stats
 
 
-def run(pages=None):
+def run(pages=None, since: str | None = None):
     """Run the scraper on all configured pages."""
+    global CUTOFF_DATE
+    cutoff_str = since or DEFAULT_CUTOFF_DATE
+    CUTOFF_DATE = datetime.strptime(cutoff_str, "%Y-%m-%d")
+    log.info(f"Cutoff date: {CUTOFF_DATE.strftime('%Y-%m-%d')}")
+
     pages_to_scrape = pages or PAGES
-    total_new = 0
+    all_stats = []
 
     with Database(DB_PATH) as db:
         log.info(f"Database has {db.count()} existing publications")
@@ -210,17 +278,24 @@ def run(pages=None):
 
             for name, category, url_path in pages_to_scrape:
                 try:
-                    new = scrape_page(page, db, name, category, url_path)
-                    total_new += new
-                    log.info(f"  → {new} new from {name}")
+                    stats = scrape_page(page, db, name, category, url_path)
+                    all_stats.append(stats)
+                    log.info(f"  → {stats['new']} new from {name} ({stats['found']} found, {stats['files']} files)")
                 except Exception as e:
                     log.error(f"Error scraping {name}: {e}")
+                    all_stats.append({"name": name, "found": 0, "new": 0, "files": 0, "errors": 1})
 
             browser.close()
 
-        log.info(f"Done. {total_new} new publications. Total in DB: {db.count()}")
+        total_new = sum(s["new"] for s in all_stats)
+        total_found = sum(s["found"] for s in all_stats)
+        total_files = sum(s["files"] for s in all_stats)
+        total_errors = sum(s["errors"] for s in all_stats)
+        log.info(f"=== SUMMARY ===")
+        log.info(f"Total found: {total_found}, New: {total_new}, Files downloaded: {total_files}, Errors: {total_errors}")
+        log.info(f"Total in DB: {db.count()}")
 
-    return total_new
+    return all_stats
 
 
 def main():
@@ -228,6 +303,8 @@ def main():
     parser = argparse.ArgumentParser(description="ISA Publications Scraper")
     parser.add_argument("--headless", action="store_true", help="Run in headless mode")
     parser.add_argument("--page", type=int, help="Scrape only page N (0-indexed)")
+    parser.add_argument("--since", type=str, default=None,
+                        help=f"Only collect publications from this date onwards (YYYY-MM-DD, default: {DEFAULT_CUTOFF_DATE})")
     args = parser.parse_args()
 
     if args.headless:
@@ -238,7 +315,7 @@ def main():
     if args.page is not None:
         pages = [PAGES[args.page]]
 
-    run(pages)
+    run(pages, since=args.since)
 
 
 if __name__ == "__main__":

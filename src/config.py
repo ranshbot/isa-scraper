@@ -1,7 +1,7 @@
 """Configuration for ISA scraper."""
 import os
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime
 
 # Project paths
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -18,9 +18,8 @@ HEADLESS = os.environ.get("ISA_HEADLESS", "false").lower() == "true"
 SLOW_MO = int(os.environ.get("ISA_SLOW_MO", "100"))
 TIMEOUT_MS = int(os.environ.get("ISA_TIMEOUT_MS", "60000"))
 
-# Scraping settings
-DEFAULT_MONTHS_BACK = int(os.environ.get("ISA_MONTHS_BACK", "6"))
-DATE_CUTOFF = datetime.now() - timedelta(days=DEFAULT_MONTHS_BACK * 30)
+# Date filtering - only collect publications from this date onwards
+DEFAULT_CUTOFF_DATE = os.environ.get("ISA_CUTOFF_DATE", "2025-10-01")
 
 BASE_URL = "https://www.new.isa.gov.il"
 
